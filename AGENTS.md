@@ -16,4 +16,7 @@
 - حالت تمرکز با کلاس `is-focus` روی ریشهٔ `.nb` پیاده شده و بدون رندر مجدد فقط کلاس و `hashiye-ui-1` را تغییر می‌دهد تا فوکوس و متن حفظ شود.
 - چاپ/PDF با ساخت برگهٔ مستقل `.nb-print` از همان `renderMarkdown` پاک‌سازی‌شده و استایل `@media print` انجام می‌شود؛ عناصر رابط در چاپ پنهان‌اند.
 - اندازهٔ قلم‌ها با متغیرهای CSS `--nb-editor-size` و `--nb-preview-size` روی `document.documentElement` اعمال می‌شود تا دیالوگ‌ها و برگهٔ چاپ هم هماهنگ باشند.
+- نسخهٔ ۱.۲ چهار ماژول تازه در `public/features/` دارد: `graph.js` (نقشهٔ ارتباط‌ها، SVG و شبیه‌سازی سبک)، `history.js` (تاریخچه در کلید `hashiye-history-1`، سقف ۳۰ نسخه برای هر یادداشت)، `backup.js` (پشتیبان کامل ۱.۲، اعتبارسنجی، ادغام و نسخهٔ ایمنی در `hashiye-backup-safety-1`) و `pwa.js` (ثبت `sw.js`، نصب، وضعیت آنلاین/آفلاین). `custom.js` این ماژول‌ها را یکپارچه می‌کند و بخش «نقشه» را با `memory.section === "graph"` در `paint` می‌سازد.
+- استایل قابلیت‌های ۱.۲ در `public/features.css` است (نه در `notebook.css`) و در `index.html` و فهرست `PRECACHE` در `public/sw.js` ثبت شده است. با هر انتشار نسخه، `VERSION` در `public/sw.js` را افزایش دهید؛ فایل‌های تازه را هم به `PRECACHE` اضافه کنید.
+- ذخیره‌سازی همچنان فقط `localStorage` است: `hashiye-notes-1`، `hashiye-ui-1` (به‌همراه `section` و `lastBackupAt`)، `hashiye-history-1` و `hashiye-backup-safety-1`. ساختار دادهٔ یادداشت‌ها تغییر نکرده و داده‌های ۱.۱ بدون تبدیل خوانده می‌شوند.
 - `README.md` مستندات فارسی پروژه است و تصاویر آن در `docs/screenshots/` قرار دارند؛ پس از تغییرات مهم آن و تصاویر را به‌روز نگه دارید. مجوز پروژه MIT است (`LICENSE`).

@@ -1,6 +1,21 @@
 // CUSTOM BLOCK: the notebook behind «حاشیه».
 // Markdown is rendered locally with marked + DOMPurify, formulas with KaTeX and code with highlight.js.
 // Notes live in the engine's records under the "note" type, so backup, restore and erase keep working.
+// Version 1.2 adds four features, each in its own module under ./features/: knowledge graph,
+// note history, advanced backup and recovery, and PWA/offline support.
+
+import {
+  faNum, escapeHtml, normTitle, normSearch, extractWikiLinks, splitTags, stripTitleHeading, plainText,
+  wordCount, readingMinutes, relativeTime, faDateTime, fileDateStamp, formatBytes, downloadBlob,
+  toLatinDigits, faToday, cssEscape, displayTitle, cleanText,
+} from "./features/text.js";
+import {
+  entriesFor, recordSnapshot, takeNoteHistory, putNoteHistory, clearNoteHistory, reasonLabel,
+  diffLines, diffStats, pruneOrphans, historyAvailable, MAX_PER_NOTE,
+} from "./features/history.js";
+import { createGraphView } from "./features/graph.js";
+import { openBackupDialog, backupText } from "./features/backup.js";
+import { pwa, initPwa } from "./features/pwa.js";
 
 const TYPE = "note";
 const UI_KEY = "hashiye-ui-1";
@@ -46,9 +61,17 @@ const ICONS = {
   type: '<path d="M3 18L8 6l5 12M4.6 14h6.8M20 18v-5a3 3 0 0 0-5.8-1.2M20 14.5c-4 0-5.5.6-5.5 2.2 0 1.1.9 1.8 2.3 1.8 1.4 0 2.5-.8 3.2-1.7"/>',
   template: '<rect x="5" y="4" width="14" height="16" rx="2"/><path d="M9 9h6M9 13h6M9 17h4"/>',
   command: '<path d="M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3"/>',
+  graph: '<circle cx="6" cy="7" r="2.2"/><circle cx="18" cy="6" r="2.2"/><circle cx="12" cy="17" r="2.2"/><path d="M8 8.2l2.6 6.6M16.4 7.6L13.2 15M8 6.6h7.6"/>',
+  unlink: '<path d="M9 15l6-6M8.5 11.5L6 14a3.5 3.5 0 0 0 5 5l2.5-2.5M15.5 12.5L18 10a3.5 3.5 0 0 0-5-5l-2.5 2.5"/>',
+  arrowOut: '<path d="M5 12h12M12 6l6 6-6 6"/>',
+  arrowIn: '<path d="M19 12H7M12 6l-6 6 6 6"/>',
+  history: '<path d="M4.5 12a7.5 7.5 0 1 0 2.3-5.4M4 4.5v3.2h3.2M12 8v4.3l3 1.7"/>',
+  archive: '<path d="M4 8h16v12H4zM3 4h18v4H3zM9.5 12h5"/>',
+  install: '<path d="M12 4v9M8.5 9.5L12 13l3.5-3.5M5 15v4h14v-4"/>',
+  dot: '<circle cx="12" cy="12" r="4"/>',
 };
 
-const APP_VERSION_FALLBACK = "1.1";
+const APP_VERSION_FALLBACK = "1.2";
 const FONT_DEFAULT = 15.5;
 const FONT_MIN = 13;
 const FONT_MAX = 22;
@@ -56,7 +79,12 @@ const FONT_MAX = 22;
 let markedReady = false;
 let activeFlush = null;
 let activePalette = null;
-let activeFocusExit = null;
+let activeEscape = null;
+let activeTeardown = null;
+let updateToastShown = false;
+
+// Register the service worker and start listening for online/offline and install events once.
+initPwa();
 
 // Persist a draft even if the tab is closed or switched before the autosave pause ends.
 if (!window.__hashiyeFlushBound) {
@@ -66,7 +94,7 @@ if (!window.__hashiyeFlushBound) {
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") flush(); });
 }
 
-// Global shortcuts: Ctrl+P opens the command palette, Escape leaves focus mode.
+// Global shortcuts: Ctrl+P opens the command palette, Escape leaves focus mode (or the graph).
 if (!window.__hashiyeKeysBound) {
   window.__hashiyeKeysBound = true;
   window.addEventListener("keydown", (event) => {
@@ -83,7 +111,7 @@ if (!window.__hashiyeKeysBound) {
       return;
     }
     if (event.key === "Escape" && !document.querySelector("dialog[open]")) {
-      activeFocusExit?.();
+      activeEscape?.();
     }
   });
 }
@@ -269,77 +297,10 @@ function paintPreview(preview, source, title = "", options = {}) {
 
 // ---------- Small helpers ----------
 
-const faNum = (value) => Number(value || 0).toLocaleString("fa-IR");
-
-function escapeHtml(value) {
-  return String(value).replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
-}
-
-// Compare note titles consistently: collapsed spaces, no case, Arabic letters folded to Persian.
-function normTitle(value) {
-  return String(value ?? "")
-    .replace(/\s+/g, " ")
-    .replace(/[يى]/g, "ی")
-    .replace(/ك/g, "ک")
-    .trim()
-    .toLowerCase();
-}
-
-function normSearch(value) {
-  return normTitle(value).replace(/\u200c/g, "");
-}
-
-// Every [[Title]] reference inside a markdown source, trimmed and collapsed.
-function extractWikiLinks(markdown) {
-  const links = [];
-  const pattern = /\[\[([^\[\]\n]{1,120})\]\]/g;
-  const source = String(markdown ?? "");
-  let match;
-  while ((match = pattern.exec(source))) {
-    const label = match[1].replace(/\s+/g, " ").trim();
-    if (label) links.push(label);
-  }
-  return links;
-}
-
 function clampFont(value, fallback = FONT_DEFAULT) {
   const num = Number(value);
   if (!Number.isFinite(num)) return fallback;
   return Math.min(FONT_MAX, Math.max(FONT_MIN, Math.round(num * 2) / 2));
-}
-
-function downloadBlob(blob, filename) {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  document.body.append(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1500);
-}
-
-const PERSIAN_DIGIT_MAP = { "۰": "0", "۱": "1", "۲": "2", "۳": "3", "۴": "4", "۵": "5", "۶": "6", "۷": "7", "۸": "8", "۹": "9", "٠": "0", "١": "1", "٢": "2", "٣": "3", "٤": "4", "٥": "5", "٦": "6", "٧": "7", "٨": "8", "٩": "9" };
-const toLatinDigits = (value) => String(value ?? "").replace(/[۰-۹٠-٩]/g, (digit) => PERSIAN_DIGIT_MAP[digit] ?? digit);
-
-// Today's Jalali date: a stable key for matching, a short label for the title and a long label.
-function faToday() {
-  const now = new Date();
-  try {
-    const parts = new Intl.DateTimeFormat("fa-IR-u-ca-persian", { year: "numeric", month: "numeric", day: "numeric" }).formatToParts(now);
-    const pick = (type) => parts.find((part) => part.type === type)?.value ?? "";
-    const year = pick("year"), month = pick("month"), day = pick("day");
-    if (year && month && day) {
-      const key = `${toLatinDigits(year)}-${toLatinDigits(month).padStart(2, "0")}-${toLatinDigits(day).padStart(2, "0")}`;
-      const long = new Intl.DateTimeFormat("fa-IR-u-ca-persian", { weekday: "long", day: "numeric", month: "long", year: "numeric" }).format(now);
-      const pad2 = (text) => (String(text).length >= 2 ? String(text) : `۰${text}`);
-      const short = `${year}/${pad2(month)}/${pad2(day)}`;
-      return { key, short, long, title: `یادداشت روزانه — ${short}` };
-    }
-  } catch {}
-  const iso = now.toISOString().slice(0, 10);
-  const label = now.toLocaleDateString("fa-IR");
-  return { key: iso, short: label, long: label, title: `یادداشت روزانه — ${label}` };
 }
 
 const DAILY_BODY = [
@@ -462,63 +423,6 @@ function writeUi(patch) {
   try { localStorage.setItem(UI_KEY, JSON.stringify({ ...readUi(), ...patch })); } catch {}
 }
 
-function splitTags(raw) {
-  return String(raw ?? "")
-    .split(/[،,]/)
-    .map((tag) => tag.replace(/^#+/, "").trim())
-    .filter(Boolean)
-    .filter((tag, index, list) => list.indexOf(tag) === index);
-}
-
-// A leading "# Title" that repeats the note's own title is dropped from excerpts, counts and preview.
-function stripTitleHeading(markdown, title) {
-  const source = String(markdown ?? "");
-  const match = /^\s*#\s+([^\n]+)(?:\n+|$)/.exec(source);
-  if (match && match[1].trim() === String(title ?? "").trim()) return source.slice(match[0].length);
-  return source;
-}
-
-function plainText(markdown, title = "") {
-  return stripTitleHeading(markdown, title)
-    .replace(/```[\s\S]*?```/g, " [کد] ")
-    .replace(/\$\$[\s\S]*?\$\$/g, " [فرمول] ")
-    .replace(/\\\[[\s\S]*?\\\]/g, " [فرمول] ")
-    .replace(/\$(?!\s)(?:\\.|[^\\$\n])+?(?<!\s)\$/g, " [فرمول] ")
-    .replace(/\\\([\s\S]*?\\\)/g, " [فرمول] ")
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/[#>*_`~\-[\]()|]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function wordCount(markdown, title = "") {
-  const text = plainText(markdown, title).replace(/\[(کد|فرمول)\]/g, " ");
-  const words = text.split(/\s+/).filter((word) => word.replace(/[^\p{L}\p{N}]/gu, "").length > 0);
-  return words.length;
-}
-
-function readingMinutes(words) {
-  return Math.max(1, Math.ceil(words / 200));
-}
-
-function relativeTime(stamp) {
-  const then = Number(stamp) || Date.now();
-  const diff = Math.max(0, Date.now() - then);
-  const minutes = Math.floor(diff / 60000);
-  if (minutes < 1) return "لحظه‌ای پیش";
-  if (minutes < 60) return `${faNum(minutes)} دقیقه پیش`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${faNum(hours)} ساعت پیش`;
-  const days = Math.floor(hours / 24);
-  if (days < 7) return `${faNum(days)} روز پیش`;
-  try {
-    return new Intl.DateTimeFormat("fa-IR", { day: "numeric", month: "long", year: days > 300 ? "numeric" : undefined }).format(new Date(then));
-  } catch {
-    return new Date(then).toLocaleDateString("fa-IR");
-  }
-}
-
 const FORMULAS = [
   { label: "کسر", tex: "\\frac{a}{b}" },
   { label: "توان", tex: "x^{n}" },
@@ -556,6 +460,10 @@ export const blocks = {
       return node;
     };
 
+    // A new block instance replaces the previous one: let the old closure release its graph,
+    // timers and PWA listener before this one takes over.
+    activeTeardown?.();
+
     const ui = readUi();
     memory.view ??= ["write", "split", "preview"].includes(ui.view)
       ? ui.view
@@ -568,6 +476,8 @@ export const blocks = {
     memory.focus ??= Boolean(ui.focus);
     memory.fontEditor ??= clampFont(ui.fontEditor, FONT_DEFAULT);
     memory.fontPreview ??= clampFont(ui.fontPreview, FONT_DEFAULT);
+    memory.section ??= ui.section === "graph" ? "graph" : "notes";
+    memory.graph ??= {};
     if (memory.activeId === undefined) memory.activeId = ui.activeId ?? null;
     if (memory.activeId && !api.records(TYPE).some((note) => note.id === memory.activeId)) memory.activeId = null;
 
@@ -576,14 +486,55 @@ export const blocks = {
     let searchTimer = 0;
     let root; // the node this closure paints
     let refs = {}; // live elements for partial updates
+    let graph = null; // the 1.2 knowledge graph view (created on first use)
+    let graphFocusId = null; // node to center after the next paint
+    let teardown = null;
     const toast = (message, actionLabel, onAction) => api.toast(message, actionLabel, onAction);
     const appVersion = api.config?.version ?? APP_VERSION_FALLBACK;
-    activeFlush = () => { if (root?.isConnected) flushSave(); };
-    activePalette = () => { if (root?.isConnected) openPalette(); };
-    activeFocusExit = () => { if (root?.isConnected && memory.focus) setFocus(false); };
 
     const notes = () => api.records(TYPE);
     const noteById = (id) => notes().find((note) => note.id === id);
+
+    activeFlush = () => { if (root?.isConnected) flushSave(); };
+    activePalette = () => { if (root?.isConnected) openPalette(); };
+    activeEscape = () => {
+      if (!root?.isConnected) return;
+      if (memory.focus) setFocus(false);
+      else if (memory.section === "graph") setSection("notes");
+    };
+    teardown = () => {
+      clearTimeout(saveTimer);
+      clearTimeout(searchTimer);
+      cancelAnimationFrame(previewFrame);
+      graph?.destroy();
+      graph = null;
+      pwa.subscribe(null);
+    };
+    activeTeardown = teardown;
+
+    // Drop history of notes that vanished (for example after the engine erased everything).
+    pruneOrphans(new Set(notes().map((note) => note.id)));
+
+    // Offline/online pill, install button and the "new version is ready" prompt.
+    const syncPwaUi = () => {
+      const pill = refs.netPill;
+      if (pill?.isConnected) {
+        const online = pwa.state.online;
+        pill.classList.toggle("is-offline", !online);
+        pill.title = online
+          ? "متصل به اینترنت — یادداشت‌ها روی همین دستگاه ذخیره می‌شوند"
+          : "بدون اتصال — یادداشت‌ها و برنامه از همین دستگاه در دسترس‌اند";
+        const label = pill.querySelector(".nb-net-label");
+        if (label) label.textContent = online ? "آنلاین" : "آفلاین";
+      }
+      const installButton = refs.installButton;
+      if (installButton?.isConnected) installButton.hidden = !pwa.state.installAvailable;
+      if (pwa.state.updateReady && !updateToastShown) {
+        updateToastShown = true;
+        toast("نسخهٔ تازه‌ای از حاشیه آماده است", "به‌روزرسانی", () => { updateToastShown = false; pwa.applyUpdate(); });
+      }
+    };
+    pwa.subscribe(syncPwaUi);
 
     // ---------- App-level helpers shared by menus and the palette ----------
 
@@ -626,6 +577,44 @@ export const blocks = {
       memory.view = key;
       memory.pending = pending;
       writeUi({ view: key });
+      paint();
+    }
+
+    function setSection(section) {
+      const next = section === "graph" ? "graph" : "notes";
+      if (memory.section === next) return;
+      if (next === "graph") flushSave();
+      memory.section = next;
+      memory.mobileSidebar = false;
+      memory.popover = null;
+      if (next === "graph") graphFocusId = null;
+      writeUi({ section: next });
+      paint();
+    }
+
+    // "نمایش در نقشه": open the graph with the note selected and centered.
+    function openGraph(centerId = null) {
+      flushSave();
+      memory.section = "graph";
+      memory.mobileSidebar = false;
+      memory.popover = null;
+      graphFocusId = centerId;
+      if (centerId) memory.graph.selectedId = centerId;
+      writeUi({ section: "graph" });
+      paint();
+    }
+
+    function openNoteFromGraph(id) {
+      const note = noteById(id);
+      if (!note) { toast("این یادداشت دیگر وجود ندارد"); return; }
+      flushSave();
+      memory.section = "notes";
+      memory.filter = "all";
+      memory.query = "";
+      memory.mobileSidebar = false;
+      memory.activeId = id;
+      memory.pending = null;
+      writeUi({ activeId: id, section: "notes" });
       paint();
     }
 
@@ -754,6 +743,19 @@ export const blocks = {
       return pending;
     }
 
+    // Keeps the version that is about to be replaced. The history store dedupes identical content
+    // and throttles snapshots, so calling this on every autosave never floods localStorage.
+    function snapshotBeforeChange(note, options = {}) {
+      const result = recordSnapshot({
+        id: note.id,
+        title: note.title ?? "",
+        body: note.body ?? "",
+        tags: note.tags ?? "",
+      }, options);
+      if (result?.failed) toast("حافظهٔ مرورگر پر است؛ تاریخچهٔ نسخه‌ها ذخیره نشد");
+      return result;
+    }
+
     // Save the pending draft quietly: the editor DOM stays put, so typing and focus are never interrupted.
     function flushSave() {
       clearTimeout(saveTimer);
@@ -765,10 +767,23 @@ export const blocks = {
       if (!note) return false;
       const previousTitle = note.title ?? "";
       const nextTitle = draft.title.trim() || "یادداشت بی‌نام";
+      const nextBody = draft.body ?? "";
+      const nextTags = draft.tags.trim();
+      const changed = previousTitle !== nextTitle || (note.body ?? "") !== nextBody || (note.tags ?? "") !== nextTags;
+      if (!changed) {
+        if (refs.status?.isConnected) {
+          refs.status.classList.remove("is-writing");
+          const label = refs.status.querySelector("span");
+          if (label) label.textContent = "ذخیره شد";
+        }
+        return false;
+      }
+      // Keep the outgoing version in history before the record changes.
+      snapshotBeforeChange(note);
       api.update(TYPE, note.id, {
         title: nextTitle,
-        body: draft.body,
-        tags: draft.tags.trim(),
+        body: nextBody,
+        tags: nextTags,
         updatedAt: Date.now(),
       }, { quiet: true });
       if (normTitle(previousTitle) !== normTitle(nextTitle)) rewriteLinks(previousTitle, nextTitle);
@@ -829,6 +844,8 @@ export const blocks = {
     }
 
     function selectNote(id) {
+      // Selecting a note from the graph view's sidebar returns to the editor.
+      if (memory.section === "graph") { openNoteFromGraph(id); return; }
       if (id === memory.activeId) { memory.mobileSidebar = false; repaint(); return; }
       memory.mobileSidebar = false;
       memory.popover = null;
@@ -852,6 +869,8 @@ export const blocks = {
       memory.mobileSidebar = false;
       memory.popover = null;
       writeUi({ activeId: memory.activeId });
+      // Deleting a note also deletes its history; undo puts both back together.
+      const removedHistory = takeNoteHistory(note.id);
       api.remove(TYPE, note.id);
       toast("یادداشت حذف شد", "بازگردانی", () => {
         const current = noteById(note.id);
@@ -864,6 +883,7 @@ export const blocks = {
         } else {
           api.add(TYPE, note);
         }
+        if (removedHistory.length) putNoteHistory(note.id, removedHistory);
       });
     }
 
@@ -979,6 +999,9 @@ export const blocks = {
       const rows = [
         ["calendar", "یادداشت روزانهٔ امروز", "ساخت یا باز کردن یادداشت امروز", openDailyNote],
         ["template", "یادداشت تازه از قالب", "ساده، درسی، صورت‌جلسه و…", openTemplates],
+        ["graph", "نقشهٔ ارتباط یادداشت‌ها", "دیدن گراف پیوندهای میان یادداشت‌ها", () => openGraph()],
+        ["history", "تاریخچهٔ این یادداشت", "مشاهده و بازیابی نسخه‌های قبلی", openHistory],
+        ["archive", "پشتیبان‌گیری و بازیابی", "پشتیبان کامل، ادغام و بازگردانی", openBackup],
         ["printer", "چاپ یا خروجی PDF", "چاپ همین یادداشت با قالب مناسب", printNote],
         ["download", "خروجی همهٔ یادداشت‌ها (md)", "یک فایل مارک‌داون از همهٔ یادداشت‌ها", exportAllMarkdown],
         ["upload", "ورود فایل‌های Markdown", "افزودن یک یا چند فایل ‎.md‎ به دفتر", triggerImportMd],
@@ -1011,8 +1034,12 @@ export const blocks = {
         { group: "فرمان‌ها", label: "درج فرمول ریاضی", hint: "۹ قالب آماده", icon: "sigma", keywords: "فرمول ریاضی math", run: openFormula },
         { group: "فرمان‌ها", label: "راهنمای Markdown و فرمول", hint: "نمونه‌های قابل کپی", icon: "book", keywords: "راهنما help راهنمای", run: openHelp },
         { group: "فرمان‌ها", label: "تغییر پوسته", hint: mode.label, icon: mode.icon, keywords: "پوسته تم روشن تیره خودکار theme", run: cycleThemeMode },
-        { group: "فرمان‌ها", label: "دریافت نسخهٔ پشتیبان (JSON)", hint: "دانلود فایل پشتیبان", icon: "download", keywords: "بکاپ پشتیبان backup", run: downloadBackup },
-        { group: "فرمان‌ها", label: "بازگردانی از پشتیبان", hint: "خواندن فایل JSON", icon: "upload", keywords: "restore import بازیابی", run: () => refs.fileInput?.click() },
+        { group: "فرمان‌ها", label: "نقشهٔ ارتباط یادداشت‌ها", hint: "گراف پیوندهای میان یادداشت‌ها", icon: "graph", keywords: "گراف نقشه ارتباط graph تور", run: () => openGraph() },
+        { group: "فرمان‌ها", label: "نمایش این یادداشت در نقشه", hint: "گراف با گره انتخاب‌شده", icon: "graph", keywords: "گراف نقشه ارتباط graph این یادداشت", run: () => openGraph(memory.activeId) },
+        { group: "فرمان‌ها", label: "تاریخچهٔ این یادداشت", hint: "مشاهده و بازیابی نسخه‌های قبلی", icon: "history", keywords: "تاریخچه نسخه بازیابی history", run: openHistory },
+        { group: "فرمان‌ها", label: "پشتیبان‌گیری و بازیابی", hint: "پشتیبان کامل، ادغام و بازگردانی", icon: "archive", keywords: "بکاپ پشتیبان backup پشتیبان‌گیری بازیابی", run: openBackup },
+        { group: "فرمان‌ها", label: "دریافت نسخهٔ پشتیبان (JSON)", hint: "دانلود سریع فایل کامل پشتیبان", icon: "download", keywords: "بکاپ پشتیبان backup", run: downloadBackup },
+        { group: "فرمان‌ها", label: "نصب حاشیه روی این دستگاه", hint: "افزودن برنامه به صفحهٔ اصلی یا دسکتاپ", icon: "install", keywords: "نصب install pwa افزودن", run: () => { pwa.promptInstall().then((done) => { if (!done) toast("اگر دکمهٔ نصب در دسترس نیست، از منوی مرورگر «نصب برنامه» را انتخاب کن"); }); } },
         { group: "فرمان‌ها", label: "ورود فایل‌های Markdown", hint: "یک یا چند فایل md", icon: "upload", keywords: "import md ورود", run: triggerImportMd },
         { group: "فرمان‌ها", label: "خروجی این یادداشت (md)", hint: "دانلود فایل مارک‌داون", icon: "download", keywords: "export خروجی", run: exportMarkdown },
         { group: "فرمان‌ها", label: "خروجی همهٔ یادداشت‌ها (md)", hint: "یک فایل از همهٔ یادداشت‌ها", icon: "download", keywords: "export همهٔ خروجی", run: exportAllMarkdown },
@@ -1145,27 +1172,226 @@ export const blocks = {
       toast(`${faNum(all.length)} یادداشت در یک فایل مارک‌داون آماده شد`);
     }
 
-    function downloadBackup() {
-      flushSave();
-      downloadBlob(new Blob([api.exportData()], { type: "application/json" }), "hashiye-backup.json");
+    // The engine's whole state (mode + records), read fresh from localStorage through the API.
+    function currentEngineState() {
+      try {
+        const state = JSON.parse(api.exportData());
+        if (!state || typeof state !== "object") throw new Error("bad state");
+        state.records ??= {};
+        if (!Array.isArray(state.records[TYPE])) state.records[TYPE] = [];
+        return state;
+      } catch {
+        return { mode: api.getMode?.() ?? "auto", records: { [TYPE]: notes() } };
+      }
     }
 
-    function importBackup(event) {
-      const file = event.target.files?.[0];
-      if (!file) return;
-      file.text().then((text) => {
-        try {
-          const data = JSON.parse(text);
-          if (!data?.records || !Array.isArray(data.records[TYPE])) throw new Error("bad backup");
-          flushSave();
+    // One-click manual backup: notes + settings + note history in one JSON file.
+    function downloadBackup() {
+      flushSave();
+      const now = Date.now();
+      const text = backupText({ engine: currentEngineState(), ui: readUi(), appVersion, now });
+      downloadBlob(new Blob([text], { type: "application/json;charset=utf-8" }), `hashiye-backup-${fileDateStamp(now)}.json`);
+      writeUi({ lastBackupAt: now });
+      toast("نسخهٔ پشتیبان کامل آماده شد");
+    }
+
+    // Full backup & recovery dialog: validates the file, shows a summary, asks for confirmation
+    // and keeps a temporary safety copy of the current state before replacing anything.
+    function openBackup() {
+      flushSave();
+      openBackupDialog({
+        el, ic, openModal, toast, appVersion,
+        getEngineState: currentEngineState,
+        getUi: () => readUi(),
+        writeUi: (patch) => writeUi(patch),
+        resetMemory: (nextUi) => {
           memory.draft = null;
-          memory.activeId = null;
-          api.importData(text);
-          toast("نسخهٔ پشتیبان بازگردانی شد");
-        } catch {
-          toast("این فایل پشتیبان معتبری از «حاشیه» نیست");
+          memory.pending = null;
+          memory.filter = "all";
+          memory.query = "";
+          memory.mobileSidebar = false;
+          memory.popover = null;
+          memory.activeId = nextUi?.activeId ?? null;
+          memory.section = nextUi?.section === "graph" ? "graph" : "notes";
+          memory.graph = {};
+          graphFocusId = null;
+        },
+        importEngine: (next) => {
+          memory.draft = null;
+          api.importData(JSON.stringify(next));
+        },
+      });
+    }
+
+    // ---------- Note history dialog (versions, preview, diff, restore) ----------
+
+    function openHistory() {
+      const base = ensureActive();
+      if (!base) { toast("یادداشتی برای دیدن تاریخچه وجود ندارد"); return; }
+      flushSave();
+      const note = noteById(base.id) ?? base;
+      if (!historyAvailable?.()) { toast("حافظهٔ مرورگر در دسترس نیست؛ تاریخچه ذخیره نمی‌شود"); return; }
+      let entries = entriesFor(note.id);
+      let activeId = entries[0]?.id ?? null;
+      let tab = "content";
+      let confirmClear = false;
+
+      const listBox = el("div.nb-hist-list", { role: "listbox", ariaLabel: "نسخه‌های قبلی یادداشت" });
+      const viewBox = el("div.nb-hist-view");
+
+      const currentContent = () => draftOf(note);
+
+      function activeEntry() {
+        return entries.find((entry) => entry.id === activeId) ?? entries[0] ?? null;
+      }
+
+      function renderList() {
+        listBox.replaceChildren();
+        if (!entries.length) {
+          listBox.append(el("div.nb-hist-empty", {}, "هنوز نسخهٔ قبلی‌ای ثبت نشده است. وقتی متن را تغییر بدهی، نسخهٔ پیشین همین‌جا نگه داشته می‌شود."));
+          return;
         }
-      }).catch(() => toast("خواندن فایل ممکن نشد")).finally(() => { event.target.value = ""; });
+        for (const entry of entries) {
+          const words = wordCount(entry.body ?? "", entry.title ?? "");
+          listBox.append(el(`button.nb-hist-item${entry.id === activeId ? ".is-active" : ""}`, {
+            type: "button", role: "option", ariaSelected: String(entry.id === activeId),
+            onclick: () => { activeId = entry.id; tab = "content"; renderList(); renderView(); },
+          },
+            el("span.nb-hist-item-time", {}, relativeTime(entry.ts)),
+            el("span.nb-hist-item-meta", {}, `${faDateTime(entry.ts)} · ${faNum(words)} واژه`),
+            el("span.nb-hist-item-reason", {}, reasonLabel(entry.reason))));
+        }
+      }
+
+      function buildPreview(entry) {
+        const box = el("div.preview.nb-hist-preview", { dir: "auto" });
+        const body = stripTitleHeading(entry.body ?? "", entry.title ?? "");
+        if (!String(body).trim()) {
+          box.append(el("div.pv-empty", {}, el("p", {}, "این نسخه متنی نداشته است.")));
+          return box;
+        }
+        try {
+          box.innerHTML = renderMarkdown(body);
+          enhancePreview(box, {
+            resolveId: resolveNoteId,
+            highlight: false,
+            onNoteLink: (id, title) => {
+              dialog.close();
+              if (id) { selectNote(id); return; }
+              createNote({ title: String(title ?? "").slice(0, 120), focus: "bodyStart" });
+            },
+          });
+        } catch {
+          box.textContent = body;
+        }
+        return box;
+      }
+
+      function buildDiff(entry) {
+        const current = currentContent();
+        const { ops, truncated } = diffLines(entry.body ?? "", current.body ?? "");
+        const stats = diffStats(ops);
+        const wrap = el("div.nb-hist-diff", { dir: "ltr" });
+        for (const op of ops) {
+          const sign = op.type === "add" ? "+" : op.type === "del" ? "−" : " ";
+          wrap.append(el(`div.nb-diff-line${op.type === "add" ? ".is-add" : op.type === "del" ? ".is-del" : ""}`,
+            el("span.nb-diff-sign", {}, sign), el("span", {}, op.text || " ")));
+        }
+        if (!ops.length) wrap.append(el("div.nb-hist-empty", {}, "تفاوتی پیدا نشد."));
+        const legend = el("div.nb-hist-legend", {},
+          el("span", {}, el("i.is-add"), `افزوده‌شده در نسخهٔ فعلی (${faNum(stats.added)})`),
+          el("span", {}, el("i.is-del"), `حذف‌شده از این نسخه (${faNum(stats.removed)})`));
+        const parts = [legend];
+        if (truncated) parts.push(el("p.nb-hist-note", {}, "تفاوت فقط برای بخشی از متن نمایش داده می‌شود (متن بسیار بلند است)."));
+        parts.push(wrap);
+        return el("div", {}, ...parts);
+      }
+
+      function renderView() {
+        viewBox.replaceChildren();
+        const entry = activeEntry();
+        if (!entry) {
+          viewBox.append(el("div.nb-hist-empty", {}, "برای این یادداشت هنوز نسخهٔ ذخیره‌شده‌ای وجود ندارد."));
+          return;
+        }
+        const tabs = el("div.nb-hist-tabs", { role: "tablist", ariaLabel: "نمایش نسخه" },
+          el(`button.nb-hist-tab${tab === "content" ? ".is-active" : ""}`, { type: "button", role: "tab", ariaSelected: String(tab === "content"), onclick: () => { tab = "content"; renderView(); } }, "متن نسخه"),
+          el(`button.nb-hist-tab${tab === "diff" ? ".is-active" : ""}`, { type: "button", role: "tab", ariaSelected: String(tab === "diff"), onclick: () => { tab = "diff"; renderView(); } }, "تفاوت با نسخهٔ فعلی"));
+
+        const head = el("div.nb-hist-view-head", {},
+          el("span.nb-hist-view-title", {}, entry.title?.trim() || "یادداشت بی‌نام"),
+          tabs);
+
+        const pane = el("div.nb-hist-pane", {}, tab === "content" ? buildPreview(entry) : buildDiff(entry));
+
+        const restoreButton = el("button.nb-primary-btn.nb-hist-restore", {
+          type: "button",
+          onclick: () => {
+            const target = entry;
+            const live = noteById(note.id);
+            if (!live) { toast("این یادداشت دیگر وجود ندارد"); return; }
+            // Keep the version being replaced, so the restore itself can be undone both from
+            // the toast and from the history list (reason: before-restore).
+            const before = { title: live.title ?? "", body: live.body ?? "", tags: live.tags ?? "" };
+            recordSnapshot({ id: live.id, ...before }, { force: true, reason: "before-restore" });
+            dialog.close();
+            memory.draft = null;
+            memory.section = "notes";
+            memory.activeId = live.id;
+            memory.pending = null;
+            writeUi({ activeId: live.id, section: "notes" });
+            api.update(TYPE, live.id, {
+              title: target.title?.trim() || "یادداشت بی‌نام",
+              body: target.body ?? "",
+              tags: target.tags ?? "",
+              updatedAt: Date.now(),
+            });
+            toast("نسخهٔ انتخاب‌شده بازیابی شد", "بازگردانی نسخهٔ قبل", () => {
+              const after = noteById(live.id);
+              if (!after) return;
+              recordSnapshot({ id: after.id, title: after.title ?? "", body: after.body ?? "", tags: after.tags ?? "" }, { force: true, reason: "before-restore" });
+              memory.draft = null;
+              memory.section = "notes";
+              memory.activeId = after.id;
+              memory.pending = null;
+              api.update(TYPE, after.id, { ...before, updatedAt: Date.now() });
+              toast("نسخهٔ بعد از بازیابی برگشت");
+            });
+          },
+        }, ic("history"), el("span", {}, "بازیابی این نسخه"));
+
+        const clearButton = el("button.nb-ghost-btn.nb-hist-clear", {
+          type: "button",
+          onclick: () => {
+            if (!confirmClear) {
+              confirmClear = true;
+              clearButton.querySelector("span").textContent = "برای پاک کردن قطعی کلیک کن";
+              setTimeout(() => { confirmClear = false; const label = clearButton.querySelector("span"); if (label?.isConnected) label.textContent = "پاک‌کردن تاریخچه"; }, 4000);
+              return;
+            }
+            clearNoteHistory(note.id);
+            entries = [];
+            activeId = null;
+            renderList();
+            renderView();
+            toast("تاریخچهٔ این یادداشت پاک شد");
+          },
+        }, ic("trash"), el("span", {}, "پاک‌کردن تاریخچه"));
+
+        const actions = el("div.nb-hist-actions", {},
+          restoreButton, clearButton,
+          el("span.nb-hist-note", {}, `حداکثر ${faNum(MAX_PER_NOTE)} نسخه برای هر یادداشت نگه داشته می‌شود`));
+        viewBox.append(head, pane, actions);
+      }
+
+      const dialog = openModal("تاریخچهٔ نسخه‌های یادداشت",
+        el("p.nb-dialog-lead", {}, "هر بار که متن یادداشت تغییر کند، نسخهٔ پیشین به‌صورت خودکار و بدون کند کردن نوشتن نگه داشته می‌شود. می‌توانی نسخه‌های قبلی را ببینی، تفاوتشان را با متن فعلی مقایسه کنی و هر کدام را بازیابی کنی."),
+        el("div.nb-hist-layout", {}, listBox, viewBox),
+        el("div.nb-dialog-footnote", {}, `یادداشت «${(note.title ?? "").trim() || "یادداشت بی‌نام"}» · بازیابی نسخه‌ها با ثبت نسخهٔ فعلی انجام می‌شود`));
+      dialog.classList.add("nb-hist-dialog");
+      renderList();
+      renderView();
+      return dialog;
     }
 
     // Import one or more .md files as new notes; existing notes are never overwritten.
@@ -1446,24 +1672,39 @@ export const blocks = {
 
     function buildTopbar() {
       const mode = themeMode();
-      const fileInput = el("input", { type: "file", accept: "application/json,.json", hidden: true, onchange: importBackup });
       const mdInput = el("input", { type: "file", accept: ".md,.markdown,.txt,text/markdown", multiple: true, hidden: true, onchange: importMarkdownFiles });
-      refs.fileInput = fileInput;
       refs.mdInput = mdInput;
+      const onGraph = memory.section === "graph";
+      const netPill = el("span.nb-net-pill", { role: "status", title: "وضعیت اتصال" }, ic("dot"), el("span.nb-net-label", {}, "آنلاین"));
+      const installButton = el("button.nb-icon-btn.nb-install-btn", {
+        type: "button", hidden: true, ariaLabel: "نصب حاشیه", title: "نصب حاشیه روی این دستگاه",
+        onclick: () => pwa.promptInstall(),
+      }, ic("install"));
+      refs.netPill = netPill;
+      refs.installButton = installButton;
+      const nav = el("nav.nb-nav", { ariaLabel: "بخش‌های برنامه" },
+        el(`button.nb-nav-btn${onGraph ? "" : ".is-active"}`, {
+          type: "button", ariaPressed: String(!onGraph), title: "یادداشت‌ها", onclick: () => setSection("notes"),
+        }, ic("note"), el("span", {}, "یادداشت‌ها")),
+        el(`button.nb-nav-btn${onGraph ? ".is-active" : ""}`, {
+          type: "button", ariaPressed: String(onGraph), title: "نقشهٔ ارتباط یادداشت‌ها", onclick: () => openGraph(),
+        }, ic("graph"), el("span", {}, "نقشه")));
       return el("header.nb-topbar", {},
         el("div.nb-brand-wrap", {},
           el("button.nb-icon-btn.nb-menu-btn", { type: "button", ariaLabel: "باز و بسته کردن فهرست یادداشت‌ها", onclick: () => { memory.mobileSidebar = !memory.mobileSidebar; repaint({ keepSidebarScroll: true }); } }, ic("menu")),
           el("a.nb-brand", { href: "#/", ariaLabel: "حاشیه، صفحهٔ یادداشت‌ها" },
             el("span.nb-logo", {}, ic("book")),
             el("span.nb-brand-text", {}, el("strong", {}, "حاشیه"), el("small", {}, `دفتر یادداشت · نسخهٔ ${faNum(appVersion)}`))),
-          el("span.nb-crumb", {}, el("span", {}, "میزکار"), ic("chevron"), el("b", {}, "یادداشت‌ها"))),
+          nav,
+          el("span.nb-crumb", {}, el("span", {}, "میزکار"), ic("chevron"), el("b", {}, onGraph ? "نقشهٔ ارتباط‌ها" : "یادداشت‌ها"))),
         el("div.nb-top-actions", {},
           el("span.nb-top-hint", {}, ic("shield"), "ذخیرهٔ خودکار روی همین مرورگر"),
+          netPill,
+          installButton,
           el("button.nb-icon-btn", { type: "button", ariaLabel: `پوسته: ${mode.label}`, title: `پوسته: ${mode.label} (کلیک برای تغییر)`, onclick: cycleThemeMode }, ic(mode.icon)),
-          el("button.nb-icon-btn", { type: "button", ariaLabel: "دانلود نسخهٔ پشتیبان", title: "دانلود نسخهٔ پشتیبان", onclick: downloadBackup }, ic("download")),
-          el("button.nb-ghost-btn.nb-import-btn", { type: "button", ariaLabel: "بازگردانی از فایل پشتیبان", title: "بازگردانی از فایل پشتیبان", onclick: () => fileInput.click() }, ic("upload"), el("span", {}, "بازگردانی")),
+          el("button.nb-icon-btn", { type: "button", ariaLabel: "پشتیبان‌گیری و بازیابی", title: "پشتیبان‌گیری و بازیابی", onclick: openBackup }, ic("download")),
+          el("button.nb-ghost-btn.nb-import-btn", { type: "button", ariaLabel: "بازیابی از فایل پشتیبان", title: "بازیابی از فایل پشتیبان", onclick: openBackup }, ic("upload"), el("span", {}, "بازگردانی")),
           el("button.nb-icon-btn", { type: "button", ariaLabel: "کارهای بیشتر", title: "کارهای بیشتر", onclick: openMoreMenu }, ic("more")),
-          fileInput,
           mdInput,
           el("button.nb-primary-btn", { type: "button", ariaLabel: "یادداشت تازه", title: "یادداشت تازه (انتخاب قالب)", onclick: openTemplates }, ic("plus"), el("span", {}, "یادداشت تازه"))));
     }
@@ -1700,6 +1941,7 @@ export const blocks = {
         el("div.nb-doc-head-top", {},
           viewSwitch,
           el("div.nb-doc-tools", {},
+            el("button.nb-tool-btn", { type: "button", title: "تاریخچهٔ نسخه‌های این یادداشت", onclick: openHistory }, ic("history"), el("span", {}, "تاریخچه")),
             el("button.nb-tool-btn", { type: "button", title: "خروجی مارک‌داون (.md)", onclick: exportMarkdown }, ic("download"), el("span", {}, "خروجی .md")),
             el("button.nb-tool-btn", { type: "button", title: "چاپ یا خروجی PDF", onclick: printNote }, ic("printer"), el("span", {}, "چاپ / PDF")),
             el("button.nb-tool-btn", { type: "button", title: "حالت تمرکز", ariaPressed: String(Boolean(memory.focus)), onclick: () => setFocus(!memory.focus) }, ic("focus"), el("span", {}, "تمرکز")),
@@ -1775,6 +2017,19 @@ export const blocks = {
       return true;
     }
 
+    // The knowledge graph is created lazily and kept alive, so its layout and cached positions
+    // survive section switches and repaints.
+    function buildGraph() {
+      if (!graph) {
+        graph = createGraphView({
+          el, ic, notes, toast,
+          openNote: (id) => openNoteFromGraph(id),
+          state: memory.graph,
+        });
+      }
+      return graph.node;
+    }
+
     // Rebuild the block in place (note switches, filters, mobile drawer).
     function paint(extra = {}) {
       if (!root) return;
@@ -1786,11 +2041,21 @@ export const blocks = {
       applyFonts();
       if (memory.mobileSidebar) root.append(el("button.nb-scrim", { type: "button", ariaLabel: "بستن فهرست", onclick: () => { memory.mobileSidebar = false; repaint(); } }));
       root.append(buildTopbar());
+      const showingGraph = memory.section === "graph";
       root.append(el("div.nb-body", {},
         buildSidebar(),
-        active ? buildEditor(active) : buildEmpty()));
+        showingGraph ? buildGraph() : (active ? buildEditor(active) : buildEmpty())));
       root.append(el("button.nb-focus-exit", { type: "button", title: "خروج از حالت تمرکز (Esc)", onclick: () => setFocus(false) }, ic("minimize"), el("span", {}, "خروج از تمرکز"), el("kbd", {}, "Esc")));
       root.classList.toggle("has-drawer", Boolean(memory.mobileSidebar));
+      syncPwaUi();
+      if (showingGraph) {
+        graph?.show();
+        const focusId = graphFocusId;
+        graphFocusId = null;
+        if (focusId) requestAnimationFrame(() => graph?.selectNode(focusId, { center: true }));
+      } else {
+        graph?.hide();
+      }
       if (pending) {
         requestAnimationFrame(() => { if (memory.pending === pending && restorePending(pending)) memory.pending = null; });
       }
@@ -1811,8 +2076,3 @@ export const blocks = {
 
 // CSS lives in notebook.css (linked from index.html). Kept exported so the engine adds nothing stale.
 export const css = "";
-
-function cssEscape(value) {
-  if (window.CSS?.escape) return window.CSS.escape(value);
-  return String(value).replace(/["\\]/g, "\\$&");
-}
