@@ -124,6 +124,7 @@ const midnightNote = [
 
 export default {
   name: "حاشیه",
+  version: "1.1",
   tagline: "جایی آرام برای نوشتن، پروراندن و پیدا کردنِ دوبارهٔ ایده‌ها.",
   icon: "note", // logo and tab icon
   look: "paper", // paper | punch | bubble | terminal | studio
