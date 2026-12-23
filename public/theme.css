@@ -1,0 +1,58 @@
+/* LOOKS. "paper" is re-tuned for «حاشیه»: warm paper, deep ink, terracotta accent.
+   Colours are light-dark(light, dark). The notebook is its own shell, so these tokens are
+   read by both the engine and the custom block. */
+
+:root, [data-look="paper"] {
+  --bg: light-dark(#f3eee4, #121513);
+  --bg-deep: light-dark(#e9e2d5, #0d100e);
+  --card: light-dark(#fffdf8, #1a1f1b);
+  --card-soft: light-dark(#faf7f0, #171c18);
+  --ink: light-dark(#20251f, #edf1e8);
+  --ink-soft: light-dark(#3b423a, #c2cbbf);
+  --muted: light-dark(#72776d, #98a096);
+  --faint: light-dark(#9b9e94, #6d766d);
+  --line: light-dark(#ded6c7, #2b332d);
+  --line-strong: light-dark(#c9bfac, #3a453d);
+  --accent: light-dark(#c5532c, #f08a5f);
+  --accent-soft: light-dark(#f7e2d6, #3a241a);
+  --on-accent: light-dark(#fffaf3, #1b130e);
+  --forest: light-dark(#1e3a32, #9fd3bc);
+  --forest-soft: light-dark(#dfeae4, #1c2e27);
+  --gold: light-dark(#c7922f, #e5b65d);
+  --danger: light-dark(#b83a2e, #ff8d80);
+  --code-bg: light-dark(#f3efe6, #111613);
+
+  --font: "Vazirmatn", "Segoe UI", Tahoma, system-ui, sans-serif;
+  --display: "Vazirmatn", "Segoe UI", Tahoma, system-ui, sans-serif;
+  --mono: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  --title-size: clamp(2.4rem, 7vw, 4rem);
+  --title-weight: 800;
+  --title-case: none;
+  --title-track: -0.02em;
+  --title-mark: "";
+  --radius: 14px;
+  --radius-sm: 9px;
+  --edge: 1px solid var(--line);
+  --shadow: 0 1px 2px light-dark(#2a21150d, #00000055);
+  --shadow-lift: 0 18px 45px -22px light-dark(#3a2a1a55, #000000cc);
+}
+
+@font-face {
+  font-family: "Vazirmatn";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("fonts/vazirmatn-arabic.woff2") format("woff2");
+  unicode-range: U+0600-06FF, U+0750-077F, U+0870-088E, U+0890-0891, U+0897-08E1, U+08E3-08FF, U+200C-200E, U+2010-2011, U+204F, U+2E41, U+FB50-FDFF, U+FE70-FE74, U+FE76-FEFC;
+}
+@font-face {
+  font-family: "Vazirmatn";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("fonts/vazirmatn-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+/* The custom notebook draws the whole interface below. */
+body { font-family: var(--font); background: var(--bg); }
